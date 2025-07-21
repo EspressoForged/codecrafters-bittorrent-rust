@@ -1,5 +1,7 @@
-use clap::{Parser, Subcommand};
+use std::net::SocketAddr;
 use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
 
 /// The top-level command-line interface for the BitTorrent client.
 #[derive(Parser, Debug)]
@@ -21,6 +23,18 @@ pub enum Command {
     Info {
         /// The path to the .torrent file.
         path: PathBuf,
+    },
+    /// Fetches the list of peers from the torrent's tracker.
+    Peers {
+        /// The path to the .torrent file.
+        path: PathBuf,
+    },
+    /// Performs a handshake with a peer.
+    Handshake {
+        /// The path to the .torrent file.
+        path: PathBuf,
+        /// The address of the peer to connect to, in <ip>:<port> format.
+        peer_addr: SocketAddr,
     },
 }
 
