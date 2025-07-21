@@ -117,26 +117,23 @@ impl Orchestrator {
     }
 
     /// Handles the logic for the `peers` command.
+    /// Handles the logic for the `peers` command.
     async fn handle_peers_command(&self, path: &PathBuf) -> Result<()> {
         let (metadata, info_hash) = parse_torrent_file(path)?;
         let peer_id = generate_peer_id();
 
-        let params = [
-            ("peer_id", hex::encode(peer_id)),
-            ("port", "6881".to_string()),
-            ("uploaded", "0".to_string()),
-            ("downloaded", "0".to_string()),
-            ("left", metadata.info.length.to_string()),
-            ("compact", "1".to_string()),
-        ];
-
-        let tracker_url = build_tracker_url(&metadata.announce, &info_hash, &params)?;
+        let tracker_url = build_tracker_url(
+            &metadata.announce,
+            &info_hash,
+            &peer_id,
+            metadata.info.length,
+        )?;
 
         let response = reqwest::get(tracker_url).await?;
         let response_bytes = response.bytes().await?;
-        let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
+        let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)
+            .with_context(|| "Failed to parse tracker response")?;
 
-        // Pass a slice `&[u8]` to the decoding function
         let peer_addrs = decode_peers_compact(&tracker_info.peers)?;
 
         for addr in peer_addrs {
@@ -218,16 +215,32 @@ fn generate_peer_id() -> [u8; 20] {
 fn build_tracker_url(
     base: &str,
     info_hash: &[u8; 20],
-    params: &[(&str, String)],
-) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(base)?;
-    let info_hash_encoded: String = info_hash.iter().map(|&b| format!("%{b:02x}")).collect();
-    url.query_pairs_mut()
-        .append_pair("info_hash", &info_hash_encoded);
-    for (key, value) in params {
-        url.query_pairs_mut().append_pair(key, value);
-    }
-    Ok(url)
+    peer_id: &[u8; 20],
+    length: usize,
+) -> Result<String> {
+    // Manually percent-encode the byte strings.
+    let info_hash_encoded = info_hash
+        .iter()
+        .map(|&b| format!("%{b:02x}"))
+        .collect::<String>();
+    let peer_id_encoded = peer_id
+        .iter()
+        .map(|&b| format!("%{b:02x}"))
+        .collect::<String>();
+
+    // Use serde_urlencoded for the string parameters.
+    let params = serde_urlencoded::to_string([
+        ("port", "6881"),
+        ("uploaded", "0"),
+        ("downloaded", "0"),
+        ("left", &length.to_string()),
+        ("compact", "1"),
+    ])?;
+
+    // Combine them manually.
+    Ok(format!(
+        "{base}?info_hash={info_hash_encoded}&peer_id={peer_id_encoded}&{params}"
+    ))
 }
 
 /// The main entry point for the library.
