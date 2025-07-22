@@ -216,6 +216,7 @@ impl Orchestrator {
     }
 
     /// Handles the logic for the `download_piece` command.
+    /// Handles the logic for the `download_piece` command.
     async fn handle_download_piece_command(
         &self,
         output_path: &PathBuf,
@@ -225,103 +226,37 @@ impl Orchestrator {
         let (metadata, info_hash) = parse_torrent_file(torrent_path)?;
         let peer_id = generate_peer_id();
 
-        // Step 1: Discover peers
         let tracker_url = build_tracker_url(
             &metadata.announce,
             &info_hash,
             &peer_id,
             metadata.info.length,
         )?;
-        let response = reqwest::get(tracker_url).await?;
-        let response_bytes = response.bytes().await?;
+        let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
         let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
         let peers = decode_peers_compact(&tracker_info.peers)?;
 
-        // For this test, we'll just try the first peer.
-        let peer_addr = peers
-            .get(0)
-            .ok_or_else(|| anyhow!("No peers found from tracker"))?;
+        for peer_addr in peers {
+            info!("Trying peer: {peer_addr}");
 
-        // Step 2: Handshake
-        let mut stream = TcpStream::connect(peer_addr).await?;
-        let handshake_msg = build_handshake_message(&info_hash, &peer_id);
-        stream.write_all(&handshake_msg).await?;
-        let mut response_buffer = [0u8; 68];
-        stream.read_exact(&mut response_buffer).await?;
-        // NOTE: We are skipping validation for this simplified example.
-
-        // Step 3: Use the codec for further communication
-        let mut framed = Framed::new(stream, BitTorrentCodec);
-
-        // Step 4: Wait for Bitfield and send Interested
-        let bitfield_msg = framed
-            .next()
-            .await
-            .ok_or_else(|| anyhow!("Peer did not send bitfield"))??;
-        if !matches!(bitfield_msg, PeerMessage::Bitfield(_)) {
-            return Err(anyhow!("Expected bitfield message from peer"));
-        }
-        framed.send(PeerMessage::Interested).await?;
-
-        // Step 5: Wait for Unchoke
-        let unchoke_msg = framed
-            .next()
-            .await
-            .ok_or_else(|| anyhow!("Peer did not send unchoke"))??;
-        if !matches!(unchoke_msg, PeerMessage::Unchoke) {
-            return Err(anyhow!("Expected unchoke message from peer"));
-        }
-
-        // Step 6: Request all blocks for the piece
-        const BLOCK_SIZE: u32 = 16 * 1024; // 16KB
-        let piece_size = if piece_index == metadata.info.pieces.chunks(20).len() - 1 {
-            metadata.info.length % metadata.info.piece_length
-        } else {
-            metadata.info.piece_length
-        } as u32;
-
-        let mut piece_data = Vec::with_capacity(piece_size as usize);
-        let mut offset = 0;
-        while offset < piece_size {
-            let block_size = std::cmp::min(BLOCK_SIZE, piece_size - offset);
-            framed
-                .send(PeerMessage::Request {
-                    index: piece_index as u32,
-                    begin: offset,
-                    length: block_size,
-                })
-                .await?;
-            offset += block_size;
-        }
-
-        // Step 7: Receive all blocks
-        while piece_data.len() < piece_size as usize {
-            let piece_msg = framed
-                .next()
-                .await
-                .ok_or_else(|| anyhow!("Peer disconnected while sending piece data"))??;
-            if let PeerMessage::Piece { data, .. } = piece_msg {
-                piece_data.extend_from_slice(&data);
-            } else {
-                warn!("Received unexpected message while downloading piece: {:?}", piece_msg);
+            // The download logic is now inside a separate function.
+            // We use a `match` to check if it succeeded.
+            match download_from_peer(peer_addr, &info_hash, &peer_id, &metadata, piece_index).await {
+                Ok(piece_data) => {
+                    // Success! Write the file and exit the loop.
+                    std::fs::write(output_path, &piece_data)?;
+                    info!("Piece {piece_index} downloaded to {}", output_path.display());
+                    return Ok(()); // Return success from the main handler
+                }
+                Err(e) => {
+                    // This peer failed, log it and the loop will try the next one.
+                    warn!("Failed to download from peer {peer_addr}: {e}. Trying next peer.");
+                }
             }
         }
 
-        // Step 8: Verify hash
-        let mut hasher = Sha1::new();
-        hasher.update(&piece_data);
-        let piece_hash: [u8; 20] = hasher.finalize().into();
-        let expected_hash = &metadata.info.pieces[piece_index * 20..(piece_index + 1) * 20];
-        
-        if piece_hash != expected_hash {
-            return Err(anyhow!("Piece hash mismatch!"));
-        }
-
-        // Step 9: Write to file
-        std::fs::write(output_path, &piece_data)?;
-        info!("Piece {piece_index} downloaded to {}", output_path.display());
-
-        Ok(())
+        // If the loop finishes without returning Ok, it means all peers failed.
+        Err(anyhow!("All peers failed."))
     }
     
 }
@@ -394,6 +329,90 @@ fn build_tracker_url(
     Ok(format!(
         "{base}?info_hash={info_hash_encoded}&peer_id={peer_id_encoded}&{params}"
     ))
+}
+
+/// This new helper function contains the logic to download a piece from a *single* peer.
+/// It returns a Result, allowing the caller to retry with a different peer if it fails.
+async fn download_from_peer(
+    peer_addr: SocketAddr,
+    info_hash: &[u8; 20],
+    peer_id: &[u8; 20],
+    metadata: &TorrentMetadata,
+    piece_index: usize,
+) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(peer_addr).await?;
+    let handshake_msg = build_handshake_message(info_hash, peer_id);
+    stream.write_all(&handshake_msg).await?;
+    let mut response_buffer = [0u8; 68];
+    stream.read_exact(&mut response_buffer).await?;
+    // Add validation!
+    if &response_buffer[28..48] != info_hash {
+        return Err(anyhow!("Handshake info hash mismatch"));
+    }
+
+    let mut framed = Framed::new(stream, BitTorrentCodec);
+
+    // Expect a bitfield message, but be prepared for other messages like KeepAlive.
+    let peer_bitfield = loop {
+        match framed.next().await.ok_or_else(|| anyhow!("Peer disconnected before sending bitfield"))?? {
+            PeerMessage::Bitfield(bytes) => break bytes,
+            PeerMessage::KeepAlive => continue, // Ignore keep-alives and wait for bitfield
+            other => return Err(anyhow!("Expected bitfield, got {other:?}")),
+        }
+    };
+    
+    // Check if the peer has the piece we want.
+    let piece_byte_index = piece_index / 8;
+    let piece_bit_index = 7 - (piece_index % 8);
+    if (peer_bitfield[piece_byte_index] >> piece_bit_index) & 1 == 0 {
+        return Err(anyhow!("Peer does not have piece {piece_index}"));
+    }
+    
+    framed.send(PeerMessage::Interested).await?;
+
+    let unchoke_msg = framed.next().await.ok_or_else(|| anyhow!("Peer did not send unchoke"))??;
+    if !matches!(unchoke_msg, PeerMessage::Unchoke) {
+        return Err(anyhow!("Expected unchoke message from peer, got {unchoke_msg:?}"));
+    }
+
+    const BLOCK_SIZE: u32 = 16 * 1024;
+    let piece_size = if piece_index == metadata.info.pieces.chunks(20).len() - 1 {
+        (metadata.info.length % metadata.info.piece_length) as u32
+    } else {
+        metadata.info.piece_length as u32
+    };
+
+    let mut piece_data = Vec::with_capacity(piece_size as usize);
+    let mut offset = 0;
+    while offset < piece_size {
+        let block_size = std::cmp::min(BLOCK_SIZE, piece_size - offset);
+        framed.send(PeerMessage::Request {
+            index: piece_index as u32,
+            begin: offset,
+            length: block_size,
+        }).await?;
+        offset += block_size;
+    }
+
+    while piece_data.len() < piece_size as usize {
+        let piece_msg = framed.next().await.ok_or_else(|| anyhow!("Peer disconnected while sending piece data"))??;
+        if let PeerMessage::Piece { data, .. } = piece_msg {
+            piece_data.extend_from_slice(&data);
+        } else {
+            return Err(anyhow!("Received unexpected message while downloading piece: {piece_msg:?}"));
+        }
+    }
+
+    let mut hasher = Sha1::new();
+    hasher.update(&piece_data);
+    let piece_hash: [u8; 20] = hasher.finalize().into();
+    let expected_hash = &metadata.info.pieces[piece_index * 20..(piece_index + 1) * 20];
+    
+    if piece_hash != expected_hash {
+        return Err(anyhow!("Piece hash mismatch!"));
+    }
+
+    Ok(piece_data)
 }
 
 /// The main entry point for the library.
