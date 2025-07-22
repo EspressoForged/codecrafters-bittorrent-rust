@@ -1,7 +1,7 @@
 //! The Storage Service is responsible for all disk I/O.
 
 use crate::{
-    messages::{CommandRxFromOrchestratorForStorage, CommandToStorage},
+    messages::{CommandRxFromOrchestratorForStorage, CommandToStorage, EventFromStorage, EventTxFromStorage},
     torrent::TorrentMetadata,
 };
 use anyhow::Result;
@@ -12,6 +12,8 @@ use tracing::{info, warn};
 pub struct StorageService {
     /// Receives commands from the Orchestrator.
     command_rx: CommandRxFromOrchestratorForStorage,
+    /// Sends events to the Orchestrator.
+    event_tx: EventTxFromStorage,
     /// A handle to the output file.
     output_file: File,
     /// The length of each piece in bytes.
@@ -21,6 +23,7 @@ pub struct StorageService {
 impl StorageService {
     pub async fn new(
         command_rx: CommandRxFromOrchestratorForStorage,
+        event_tx: EventTxFromStorage,
         output_path: &PathBuf,
         metadata: &TorrentMetadata,
     ) -> Result<Self> {
@@ -30,6 +33,7 @@ impl StorageService {
 
         Ok(Self {
             command_rx,
+            event_tx,
             output_file,
             piece_length: metadata.info.piece_length,
         })
@@ -47,6 +51,7 @@ impl StorageService {
                         warn!("Failed to write piece {index}: {e}");
                     } else {
                         info!("Successfully wrote piece {index} to disk.");
+                        self.event_tx.send(EventFromStorage::PieceWritten(index)).await?;
                     }
                 }
             }

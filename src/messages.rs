@@ -17,6 +17,10 @@ pub type CommandTxToNetwork = mpsc::Sender<CommandToNetwork>;
 /// A channel for receiving commands in the Network Service.
 pub type CommandRxFromOrchestrator = mpsc::Receiver<CommandToNetwork>;
 
+// A channel for the Storage service to report back.
+pub type EventTxFromStorage = mpsc::Sender<EventFromStorage>;
+pub type EventRxFromStorage = mpsc::Receiver<EventFromStorage>;
+
 /// A channel for sending events from the Network Service to the Orchestrator.
 pub type EventTxFromNetwork = mpsc::Sender<EventFromNetwork>;
 /// A channel for receiving events in the Orchestrator.
@@ -29,6 +33,13 @@ pub enum CommandToNetwork {
     ConnectToPeer(SocketAddr),
     /// Sends a peer-wire protocol message to a specific connected peer.
     SendMessage(PeerId, PeerMessage),
+}
+
+// Event the Storage service can send.
+#[derive(Debug)]
+pub enum EventFromStorage {
+    /// Confirms that a piece has been successfully written to disk.
+    PieceWritten(usize), // piece_index
 }
 
 /// Events that the Network Service sends back to the Orchestrator.
