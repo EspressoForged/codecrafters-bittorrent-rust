@@ -5,24 +5,25 @@ authors = ["Codecrafters <hello@codecrafters.io>"]
 edition = "2021"
 
 [dependencies]
-anyhow = "1.0.68"
-bytes = "1.3.0"
-clap = { version = "4.0.32", features = ["derive"] }
-regex = "1"
-reqwest = { version = "0.11.18", features = ["json"] } # Removed "blocking" feature
-serde = { version = "1.0.136", features = ["derive"] }
-serde_bencode = "0.2.3"
-serde_bytes = "0.11.12"
-serde_json = "1.0.105"
-serde_urlencoded = "0.7.1"
-sha1 = "0.10.1"
-tempfile = "3"
-thiserror = "1.0.38"
-tokio = { version = "1.23.0", features = ["full"] }
-tokio-util = { version = "0.7.8", features = ["codec"] } # Added for future milestones
-tracing = "0.1.37"                                     # Added for logging
-tracing-subscriber = "0.3.16"                          # Added for logging
+anyhow = "1.0.68"                               # For simple, flexible error handling in application code.
+bytes = "1.3.0"                                 # For efficient, zero-copy byte buffer manipulation.
+clap = { version = "4.0.32", features = ["derive"] } # For parsing command-line arguments.
+futures = "0.3.28"                              # Provides the StreamExt trait for the .next() method on streams.
+reqwest = { version = "0.11.18", features = ["json"] } # For making asynchronous HTTP requests to the tracker.
+serde = { version = "1.0.136", features = ["derive"] } # The core serialization/deserialization framework.
+serde_bencode = "0.2.3"                         # The data format driver for Bencode.
+serde_bytes = "0.11.12"                         # A helper for efficiently handling byte strings with serde.
+serde_json = "1.0.105"                          # The data format driver for JSON, used for the 'decode' command.
+serde_urlencoded = "0.7.1"                      # For building URL query strings.
+sha1 = "0.10.1"                                 # For SHA-1 hashing (info hash, piece verification).
+thiserror = "1.0.38"                            # For creating custom, typed error enums in library code.
+tokio = { version = "1.23.0", features = ["full"] } # The asynchronous runtime for I/O, tasks, and timing.
+tokio-util = { version = "0.7.8", features = ["codec"] } # Provides the Encoder/Decoder traits for message framing.
+tracing = "0.1.37"                              # A framework for instrumenting the application for logging/diagnostics.
+tracing-subscriber = "0.3.16"                   # A subscriber for processing and outputting tracing data.
+url = "2.3.1"                                   # For robustly parsing magnet link URIs.
 
 [dev-dependencies]
-assert_cmd = "2.0.12"                                  # For integration testing the CLI
-predicates = "3.1.0"
+assert_cmd = "2.0.12"                           # For writing integration tests for the command-line interface.
+predicates = "3.1.0"                            # Provides convenient assertion helpers for tests.
+tempfile = "3"                                  # For creating temporary files and directories in tests.
