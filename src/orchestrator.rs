@@ -25,6 +25,7 @@ use tokio::{
 use tokio_util::codec::Framed;
 use tracing::{info, warn};
 
+use bytes::Buf;
 use serde::Deserialize;
 use url::Url;
 
@@ -120,7 +121,7 @@ impl Orchestrator {
         let peer_id = generate_peer_id();
 
         // Use a dummy length for the tracker request. It's often not strictly required.
-        let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 0)?;
+        let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 1)?;
         let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
         let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
         let peers = decode_peers_compact(&tracker_info.peers)?;
@@ -147,18 +148,40 @@ impl Orchestrator {
 
         // Use the codec to receive the extended handshake message
         let mut framed = Framed::new(stream, BitTorrentCodec);
-        let ext_handshake_msg = framed.next().await
-            .ok_or_else(|| anyhow!("Peer did not send extended handshake"))??;
+        loop {
+            let Some(Ok(msg)) = framed.next().await else {
+                return Err(anyhow!("Peer disconnected before sending extended handshake"));
+            };
 
-        if let PeerMessage::Extended(payload) = ext_handshake_msg {
-            let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
-            if let Some(metadata_id) = decoded.message_ids.get("ut_metadata") {
-                println!("Peer Metadata Extension ID: {metadata_id}");
-            } else {
-                return Err(anyhow!("Peer does not support ut_metadata extension"));
+            match msg {
+                PeerMessage::Extended(mut payload) => { // Make payload mutable
+                    // The first byte of the extended payload is the extended message ID.
+                    // For an extended handshake, this should be 0.
+                    let extended_msg_id = payload.get_u8();
+                    if extended_msg_id == 0 {
+                        // The rest of the payload is the bencoded dictionary.
+                        let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
+                        if let Some(metadata_id) = decoded.message_ids.get("ut_metadata") {
+                            println!("Peer Metadata Extension ID: {metadata_id}");
+                            break; // Success
+                        } else {
+                            return Err(anyhow!("Peer does not support ut_metadata extension"));
+                        }
+                    } else {
+                        info!("Ignoring non-handshake extended message with ID: {extended_msg_id}");
+                        continue;
+                    }
+                }
+                PeerMessage::Bitfield(_) => {
+                    // It's valid for a peer to send a bitfield first. We can just ignore it for this command.
+                    info!("Received bitfield before extended handshake, ignoring.");
+                    continue;
+                }
+                // We could also handle KeepAlive, etc., here if needed.
+                other => {
+                    return Err(anyhow!("Expected extended handshake, got {other:?}"));
+                }
             }
-        } else {
-            return Err(anyhow!("Expected extended handshake, got {ext_handshake_msg:?}"));
         }
 
         Ok(())
