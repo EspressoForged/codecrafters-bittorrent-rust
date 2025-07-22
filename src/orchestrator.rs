@@ -25,6 +25,9 @@ use tokio::{
 use tokio_util::codec::Framed;
 use tracing::{info, warn};
 
+use serde::Deserialize;
+use url::Url;
+
 //== State Management Structs ==//
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +38,7 @@ enum PieceStatus {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct PeerState {
     addr: SocketAddr,
     bitfield: Vec<u8>,
@@ -56,6 +60,13 @@ struct SessionState {
     metadata: TorrentMetadata,
     _downloaded_pieces: u32,
     written_pieces: u32,
+}
+
+// A struct for parsing the extended handshake payload.
+#[derive(Debug, Deserialize)]
+struct ExtendedHandshakePayload {
+    #[serde(rename = "m")]
+    message_ids: HashMap<String, i64>,
 }
 
 pub struct Orchestrator {
@@ -86,12 +97,73 @@ impl Orchestrator {
                     .await?
             }
             Command::Download { output, path } => self.handle_download_command(output, path).await?,
+            Command::MagnetParse { magnet_link } => self.handle_magnet_parse(magnet_link)?,
+            Command::MagnetHandshake { magnet_link } => self.handle_magnet_handshake(magnet_link).await?,
             _ => unimplemented!("This command is not yet implemented"),
         }
 
         info!("Orchestrator shutting down.");
         Ok(())
     }
+
+    // Handler for `magnet_parse`
+    fn handle_magnet_parse(&self, magnet_link: &str) -> Result<()> {
+        let (info_hash, announce) = parse_magnet_link(magnet_link)?;
+        println!("Info Hash: {}", hex::encode(info_hash));
+        println!("Tracker URL: {announce}");
+        Ok(())
+    }
+
+    // Handler for `magnet_handshake`
+    async fn handle_magnet_handshake(&self, magnet_link: &str) -> Result<()> {
+        let (info_hash, announce) = parse_magnet_link(magnet_link)?;
+        let peer_id = generate_peer_id();
+
+        // Use a dummy length for the tracker request. It's often not strictly required.
+        let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 0)?;
+        let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
+        let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
+        let peers = decode_peers_compact(&tracker_info.peers)?;
+
+        let peer_addr = peers.get(0).ok_or_else(|| anyhow!("No peers found"))?;
+
+        // Perform an EXTENDED handshake
+        let mut stream = TcpStream::connect(peer_addr).await?;
+        let handshake_msg = build_extended_handshake_message(&info_hash, &peer_id); // Note the different helper
+        stream.write_all(&handshake_msg).await?;
+        let mut response_buffer = [0u8; 68];
+        stream.read_exact(&mut response_buffer).await?;
+
+        // Validate handshake response for extension support
+        if response_buffer[28..48] != info_hash {
+            return Err(anyhow::anyhow!("Handshake info hash mismatch"));
+        }
+        if (response_buffer[25] & 0x10) == 0 {
+            return Err(anyhow::anyhow!("Peer does not support extension protocol"));
+        }
+        
+        let response_peer_id = &response_buffer[48..68];
+        println!("Peer ID: {}", hex::encode(response_peer_id));
+
+        // Use the codec to receive the extended handshake message
+        let mut framed = Framed::new(stream, BitTorrentCodec);
+        let ext_handshake_msg = framed.next().await
+            .ok_or_else(|| anyhow!("Peer did not send extended handshake"))??;
+
+        if let PeerMessage::Extended(payload) = ext_handshake_msg {
+            let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
+            if let Some(metadata_id) = decoded.message_ids.get("ut_metadata") {
+                println!("Peer Metadata Extension ID: {metadata_id}");
+            } else {
+                return Err(anyhow!("Peer does not support ut_metadata extension"));
+            }
+        } else {
+            return Err(anyhow!("Expected extended handshake, got {ext_handshake_msg:?}"));
+        }
+
+        Ok(())
+    }
+
 
     async fn handle_download_command(&self, output_path: &PathBuf, torrent_path: &PathBuf) -> Result<()> {
         let (metadata, info_hash) = parse_torrent_file(torrent_path)?;
@@ -598,4 +670,38 @@ async fn download_from_peer(
         return Err(anyhow!("Piece hash mismatch!"));
     }
     Ok(piece_data)
+}
+
+/// Parses a magnet link to extract the info hash and tracker announce URL.
+fn parse_magnet_link(magnet_link: &str) -> Result<([u8; 20], String)> {
+    let url = Url::parse(magnet_link)?;
+    
+    let info_hash_hex = url.query_pairs()
+        .find(|(key, _)| key == "xt")
+        .map(|(_, val)| val.strip_prefix("urn:btih:").unwrap_or(&val).to_string())
+        .ok_or_else(|| anyhow!("Magnet link missing 'xt' (info hash) parameter"))?;
+    
+    let announce = url.query_pairs()
+        .find(|(key, _)| key == "tr")
+        .map(|(_, val)| val.to_string())
+        .ok_or_else(|| anyhow!("Magnet link missing 'tr' (tracker) parameter"))?;
+
+    let mut info_hash = [0u8; 20];
+    hex::decode_to_slice(&info_hash_hex, &mut info_hash)
+        .with_context(|| format!("Failed to decode info hash from hex: {info_hash_hex}"))?;
+    
+    Ok((info_hash, announce))
+}
+
+/// Builds a handshake message that signals support for the Extension Protocol (BEP 10).
+fn build_extended_handshake_message(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(68);
+    msg.push(19);
+    msg.extend_from_slice(b"BitTorrent protocol");
+    let mut reserved = [0u8; 8];
+    reserved[5] |= 0x10; // Set the 20th bit from the right (Extension Protocol)
+    msg.extend_from_slice(&reserved);
+    msg.extend_from_slice(info_hash);
+    msg.extend_from_slice(peer_id);
+    msg
 }

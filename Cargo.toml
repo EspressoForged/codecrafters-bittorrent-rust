@@ -9,6 +9,7 @@ anyhow = "1.0.68"                               # For simple, flexible error han
 bytes = "1.3.0"                                 # For efficient, zero-copy byte buffer manipulation.
 clap = { version = "4.0.32", features = ["derive"] } # For parsing command-line arguments.
 futures = "0.3.28"                              # Provides the StreamExt trait for the .next() method on streams.
+hex = "0.4.3"
 reqwest = { version = "0.11.18", features = ["json"] } # For making asynchronous HTTP requests to the tracker.
 serde = { version = "1.0.136", features = ["derive"] } # The core serialization/deserialization framework.
 serde_bencode = "0.2.3"                         # The data format driver for Bencode.

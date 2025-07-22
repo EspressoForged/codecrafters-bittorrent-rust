@@ -30,6 +30,7 @@ pub enum PeerMessage {
         begin: u32,
         length: u32,
     },
+    Extended(Bytes),
 }
 
 /// A simple, empty struct used to represent our codec.
@@ -107,6 +108,7 @@ impl Decoder for BitTorrentCodec {
                 begin: payload_body.get_u32(),
                 length: payload_body.get_u32(),
             },
+            20 => PeerMessage::Extended(payload_body),
             _ => {
                 return Err(anyhow!(
                     "Received unknown message ID: {}",
@@ -178,12 +180,19 @@ impl Encoder<PeerMessage> for BitTorrentCodec {
                 index,
                 begin,
                 length,
+                            
             } => {
                 dst.put_u32(13);
                 dst.put_u8(8);
                 dst.put_u32(index);
                 dst.put_u32(begin);
                 dst.put_u32(length);
+            }
+            // Handle encoding for extended messages
+            PeerMessage::Extended(payload) => {
+                dst.put_u32(1 + payload.len() as u32);
+                dst.put_u8(20);
+                dst.put(&payload[..]);
             }
         }
         Ok(())
