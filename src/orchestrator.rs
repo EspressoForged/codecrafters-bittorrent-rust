@@ -25,8 +25,8 @@ use tokio::{
 use tokio_util::codec::Framed;
 use tracing::{info, warn};
 
-use bytes::Buf;
-use serde::Deserialize;
+use bytes::{Buf, BufMut, BytesMut};
+// use serde::Deserialize;
 use url::Url;
 
 //== State Management Structs ==//
@@ -64,7 +64,7 @@ struct SessionState {
 }
 
 // A struct for parsing the extended handshake payload.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct ExtendedHandshakePayload {
     #[serde(rename = "m")]
     message_ids: HashMap<String, i64>,
@@ -120,7 +120,7 @@ impl Orchestrator {
         let (info_hash, announce) = parse_magnet_link(magnet_link)?;
         let peer_id = generate_peer_id();
 
-        // Use a dummy length for the tracker request. It's often not strictly required.
+        // Use a non-zero 'left' value to indicate we are a downloader.
         let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 1)?;
         let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
         let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
@@ -130,7 +130,7 @@ impl Orchestrator {
 
         // Perform an EXTENDED handshake
         let mut stream = TcpStream::connect(peer_addr).await?;
-        let handshake_msg = build_extended_handshake_message(&info_hash, &peer_id); // Note the different helper
+        let handshake_msg = build_extended_handshake_message(&info_hash, &peer_id);
         stream.write_all(&handshake_msg).await?;
         let mut response_buffer = [0u8; 68];
         stream.read_exact(&mut response_buffer).await?;
@@ -143,18 +143,35 @@ impl Orchestrator {
             return Err(anyhow::anyhow!("Peer does not support extension protocol"));
         }
         
+        // Now that handshakes are exchanged, wrap the stream in the codec
+        let mut framed = Framed::new(stream, BitTorrentCodec);
+
+        // SEND our own extended handshake immediately.
+        // We advertise support for `ut_metadata` and assign it message ID 1.
+        let our_ext_handshake = ExtendedHandshakePayload {
+            message_ids: HashMap::from([("ut_metadata".to_string(), 1)]),
+        };
+        let payload = serde_bencode::to_bytes(&our_ext_handshake)?;
+        
+        // The extended handshake payload itself has an ID of 0.
+        let mut full_payload = BytesMut::with_capacity(1 + payload.len());
+        full_payload.put_u8(0); // extended message ID for handshake
+        full_payload.put(&payload[..]);
+
+        framed.send(PeerMessage::Extended(full_payload.freeze())).await?;
+
+        // NOW we can print our first line of output
         let response_peer_id = &response_buffer[48..68];
         println!("Peer ID: {}", hex::encode(response_peer_id));
-
-        // Use the codec to receive the extended handshake message
-        let mut framed = Framed::new(stream, BitTorrentCodec);
+        
+        // And loop to receive the peer's extended handshake
         loop {
             let Some(Ok(msg)) = framed.next().await else {
                 return Err(anyhow!("Peer disconnected before sending extended handshake"));
             };
 
             match msg {
-                PeerMessage::Extended(mut payload) => { // Make payload mutable
+                PeerMessage::Extended(mut payload) => {
                     // The first byte of the extended payload is the extended message ID.
                     // For an extended handshake, this should be 0.
                     let extended_msg_id = payload.get_u8();
@@ -169,24 +186,17 @@ impl Orchestrator {
                         }
                     } else {
                         info!("Ignoring non-handshake extended message with ID: {extended_msg_id}");
-                        continue;
                     }
                 }
                 PeerMessage::Bitfield(_) => {
-                    // It's valid for a peer to send a bitfield first. We can just ignore it for this command.
                     info!("Received bitfield before extended handshake, ignoring.");
-                    continue;
                 }
-                // We could also handle KeepAlive, etc., here if needed.
-                other => {
-                    return Err(anyhow!("Expected extended handshake, got {other:?}"));
-                }
+                _ => { /* Ignore other messages like KeepAlive */ }
             }
         }
-
+        
         Ok(())
     }
-
 
     async fn handle_download_command(&self, output_path: &PathBuf, torrent_path: &PathBuf) -> Result<()> {
         let (metadata, info_hash) = parse_torrent_file(torrent_path)?;
