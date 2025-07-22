@@ -50,7 +50,7 @@ impl Decoder for BitTorrentCodec {
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
         // A keep-alive message is 4 bytes of all zeros.
-        if src.len() >= 4 && &src[..4] == &[0, 0, 0, 0] {
+        if src.len() >= 4 && src[..4] == [0, 0, 0, 0] {
             src.advance(4);
             return Ok(Some(PeerMessage::KeepAlive));
         }
@@ -72,7 +72,7 @@ impl Decoder for BitTorrentCodec {
 
         // We have a full frame, so we can consume it.
         src.advance(4); // Consume the length prefix
-        
+
         // If the length was 0, it's a KeepAlive.
         if length_prefix == 0 {
             return Ok(Some(PeerMessage::KeepAlive));
@@ -167,11 +167,7 @@ impl Encoder<PeerMessage> for BitTorrentCodec {
                 dst.put_u32(begin);
                 dst.put_u32(length);
             }
-            PeerMessage::Piece {
-                index,
-                begin,
-                data,
-            } => {
+            PeerMessage::Piece { index, begin, data } => {
                 dst.put_u32(9 + data.len() as u32); // 1 for id + 2 * 4 for index/begin + data
                 dst.put_u8(7);
                 dst.put_u32(index);

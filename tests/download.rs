@@ -3,7 +3,7 @@ use assert_cmd::Command;
 use sha1::Digest;
 use tempfile::NamedTempFile;
 
-use codecrafters_bittorrent::utils::hex; 
+use codecrafters_bittorrent::utils::hex;
 
 fn get_cli_command() -> Command {
     Command::cargo_bin("codecrafters-bittorrent").unwrap()

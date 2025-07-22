@@ -107,6 +107,8 @@ pub struct Config {
 
 impl From<Cli> for Config {
     fn from(cli: Cli) -> Self {
-        Self { command: cli.command }
+        Self {
+            command: cli.command,
+        }
     }
 }
