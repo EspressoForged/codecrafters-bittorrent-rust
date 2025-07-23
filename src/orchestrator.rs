@@ -8,13 +8,14 @@ use crate::{
     session::{InFlightPiece, PeerState, PieceStatus, SessionState},
     storage::StorageService,
     tasks::{
-        self, ExtendedHandshakePayload, MetadataRequest, MetadataResponse
-    },    torrent::{decode_peers_compact, TorrentMetadata, TrackerResponse},
+        handle_decode_command, handle_handshake_command, handle_info_command, handle_magnet_download_piece, handle_magnet_handshake, handle_magnet_info, handle_magnet_parse, handle_peers_command, try_fetch_metadata_from_peer, ExtendedHandshakePayload, MetadataRequest, MetadataResponse
+    },    
+    torrent::{decode_peers_compact, TorrentMetadata, TrackerResponse},
     utils::{
         build_handshake_message, build_tracker_url, generate_peer_id, parse_magnet_link, parse_torrent_file, peer_has_piece
     },
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, BufMut, BytesMut};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,11 +41,11 @@ impl Orchestrator {
         info!("Orchestrator started.");
 
         match &self.config.command {
-            Command::Decode { value } => tasks::handle_decode_command(value)?,
-            Command::Info { path } => tasks::handle_info_command(path)?,
-            Command::Peers { path } => tasks::handle_peers_command(path).await?,
+            Command::Decode { value } => handle_decode_command(value)?,
+            Command::Info { path } => handle_info_command(path)?,
+            Command::Peers { path } => handle_peers_command(path).await?,
             Command::Handshake { path, peer_addr } => {
-                tasks::handle_handshake_command(path, *peer_addr).await?
+                handle_handshake_command(path, *peer_addr).await?
             }            
             Command::DownloadPiece {
                 output,
@@ -55,16 +56,16 @@ impl Orchestrator {
                     .await?
             }
             Command::Download { output, path } => self.handle_download_command(output, path).await?,
-            Command::MagnetParse { magnet_link } => tasks::handle_magnet_parse(magnet_link)?,
+            Command::MagnetParse { magnet_link } => handle_magnet_parse(magnet_link)?,
             Command::MagnetHandshake { magnet_link } => {
-                tasks::handle_magnet_handshake(magnet_link).await?
+                handle_magnet_handshake(magnet_link).await?
             }
-            Command::MagnetInfo { magnet_link } => tasks::handle_magnet_info(magnet_link).await?,
+            Command::MagnetInfo { magnet_link } => handle_magnet_info(magnet_link).await?,
             Command::MagnetDownloadPiece {
                 output,
                 magnet_link,
                 piece_index,
-            } => tasks::handle_magnet_download_piece(output, magnet_link, *piece_index).await?,
+            } => handle_magnet_download_piece(output, magnet_link, *piece_index).await?,
             Command::MagnetDownload {
                 output,
                 magnet_link,
@@ -90,7 +91,7 @@ impl Orchestrator {
     ) -> Result<()> {
         let (metadata, info_hash) = parse_torrent_file(torrent_path)?;
         let peer_id = generate_peer_id();
-        let peers = self.discover_peers(torrent_path).await?;
+        let peers = self.discover_peers(&metadata, &info_hash, &peer_id).await?;
         for peer_addr in peers {
             info!("Trying peer: {peer_addr}");
             match download_from_peer(peer_addr, &info_hash, &peer_id, &metadata, piece_index).await {
@@ -107,9 +108,9 @@ impl Orchestrator {
         Err(anyhow!("All peers failed."))
     }
 
-    async fn discover_peers(&self, path: &PathBuf) -> Result<Vec<SocketAddr>> {
-        let (metadata, info_hash) = parse_torrent_file(path)?;
-        let peer_id = generate_peer_id();
+    async fn discover_peers(&self, metadata: &TorrentMetadata, info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Result<Vec<SocketAddr>> {
+        // let (metadata, info_hash) = parse_torrent_file(path)?;
+        // let peer_id = generate_peer_id();
         let tracker_url = build_tracker_url(
             &metadata.announce,
             &info_hash,
@@ -124,6 +125,7 @@ impl Orchestrator {
     async fn handle_download_command(&self, output_path: &PathBuf, torrent_path: &PathBuf) -> Result<()> {
         let (metadata, info_hash) = parse_torrent_file(torrent_path)?;
         let peer_id = generate_peer_id();
+        let initial_peers = self.discover_peers(&metadata, &info_hash, &peer_id).await?;
         let num_pieces = metadata.info.pieces.len() / 20;
 
         let mut state = SessionState {
@@ -154,6 +156,7 @@ impl Orchestrator {
         tokio::spawn(async move { storage_service.run().await });
 
         self.run_main_loop(
+            initial_peers,
             torrent_path,
             output_path,
             net_cmd_tx,
@@ -169,6 +172,7 @@ impl Orchestrator {
 
     async fn run_main_loop(
         &self,
+        initial_peers: Vec<SocketAddr>,
         path: &PathBuf,
         output_path: &PathBuf,
         command_tx: messages::CommandTxToNetwork,
@@ -179,8 +183,7 @@ impl Orchestrator {
     ) -> Result<()> {
         info!("Starting main event loop for download.");
 
-        let peer_addrs = self.discover_peers(path).await?;
-        for peer in peer_addrs {
+        for peer in initial_peers {
             command_tx.send(CommandToNetwork::ConnectToPeer(peer)).await?;
         }
 
@@ -372,39 +375,54 @@ impl Orchestrator {
     }
 
     /// Handles the `magnet_download` command.
-    async fn handle_magnet_download(
+    pub async fn handle_magnet_download(
         &self,
         output_path: &PathBuf,
         magnet_link: &str,
     ) -> Result<()> {
         info!("Starting download from magnet link...");
 
-        // --- Phase 1: Acquire Metadata (using our robust task helper) ---
+        // --- Phase 1: Acquire Metadata (reusing our robust task helper) ---
         let (info_hash, announce) = parse_magnet_link(magnet_link)?;
         let peer_id = generate_peer_id();
         let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 1)?;
         let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
         let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
-        let peers = decode_peers_compact(&tracker_info.peers)?;
+
+
+        let temp_metadata_for_tracker = TorrentMetadata {
+            announce: announce.clone(),
+            info: crate::torrent::TorrentInfo {
+                name: "".to_string(), // Name is unknown
+                length: 1, // Use a non-zero length
+                piece_length: 0,
+                pieces: Vec::new(),
+            },
+        };
+        let peers = self.discover_peers(&temp_metadata_for_tracker, &info_hash, &peer_id).await?;
+
+
+
 
         let mut info_bytes = None;
-        for peer_addr in peers {
+        for peer_addr in &peers {
             info!("Attempting to fetch metadata from peer: {peer_addr}");
-            match tasks::try_fetch_metadata_from_peer(peer_addr, &info_hash, &peer_id).await {
+            match try_fetch_metadata_from_peer(*peer_addr, &info_hash, &peer_id).await {
                 Ok(bytes) => {
                     info_bytes = Some(bytes);
-                    break;
+                    break; // Success!
                 }
-                Err(e) => warn!(error = ?e, "Failed, trying next peer"),
+                Err(e) => warn!(error = ?e, "Failed to fetch metadata from peer, trying next"),
             }
         }
-        let info_bytes = info_bytes.ok_or_else(|| anyhow!("Could not fetch metadata from any peer."))?;
+        let info_bytes =
+            info_bytes.ok_or_else(|| anyhow!("Could not fetch metadata from any peer."))?;
         let info: crate::torrent::TorrentInfo = serde_bencode::from_bytes(&info_bytes)?;
 
         // --- Phase 2: Start Concurrent Download (reusing the `download` command's logic) ---
         info!("Metadata acquired. Starting concurrent download.");
-        
-        // We have the info hash and can construct the full metadata object.
+
+        // We now have all the necessary info to construct the full metadata object.
         let metadata = TorrentMetadata { announce, info };
         let num_pieces = metadata.info.pieces.len() / 20;
 
@@ -418,14 +436,22 @@ impl Orchestrator {
             written_pieces: 0,
         };
 
+        // Create all the channels for the services.
         let (net_cmd_tx, net_cmd_rx) = mpsc::channel(32);
         let (net_event_tx, mut net_event_rx) = mpsc::channel(32);
         let (storage_cmd_tx, storage_cmd_rx) = mpsc::channel(32);
         let (storage_event_tx, mut storage_event_rx) = mpsc::channel(32);
 
+        // Spawn the Network Service.
         let mut network_service = NetworkService::new(net_cmd_rx, net_event_tx, info_hash, peer_id);
         tokio::spawn(async move { network_service.run().await });
 
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
+        }
+
+        // Spawn the Storage Service.
         let mut storage_service = StorageService::new(
             storage_cmd_rx,
             storage_event_tx,
@@ -435,9 +461,12 @@ impl Orchestrator {
         .await?;
         tokio::spawn(async move { storage_service.run().await });
 
-        // We use a temporary PathBuf for the torrent path argument, as it's just for logging.
-        let temp_torrent_path = PathBuf::from(format!("{}.torrent", output_path.display()));
+        // A magnet link doesn't have a filename, so we use a placeholder for logging.
+        let temp_torrent_path = PathBuf::from("magnet.torrent");
+        
+        // Enter the main event loop to download the file.
         self.run_main_loop(
+            peers,
             &temp_torrent_path,
             output_path,
             net_cmd_tx,
@@ -447,7 +476,7 @@ impl Orchestrator {
             &mut state,
         )
         .await
-    }    
+    }
 }
 
 pub async fn run_client(cli: Cli) -> Result<()> {
