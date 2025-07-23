@@ -217,17 +217,14 @@ pub async fn handle_magnet_download_piece(
     magnet_link: &str,
     piece_index: usize,
 ) -> Result<()> {
-    // 1. Get info hash and tracker from magnet link
+    // --- Phase 1: Acquire Metadata ---
     let (info_hash, announce) = parse_magnet_link(magnet_link)?;
     let peer_id = generate_peer_id();
-
-    // 2. Get peers from tracker
     let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 1)?;
     let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
     let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
     let peers = decode_peers_compact(&tracker_info.peers)?;
 
-    // 3. Fetch the metadata from the first available peer
     let mut info_bytes = None;
     for peer_addr in &peers {
         match try_fetch_metadata_from_peer(*peer_addr, &info_hash, &peer_id).await {
@@ -235,26 +232,24 @@ pub async fn handle_magnet_download_piece(
                 info_bytes = Some(bytes);
                 break;
             }
-            Err(e) => warn!(error = ?e, "Failed to fetch metadata from peer, trying next"),
+            Err(e) => warn!(error = ?e, "Failed to fetch metadata, trying next"),
         }
     }
-    let info_bytes = info_bytes.ok_or_else(|| anyhow!("Could not fetch metadata from any peer."))?;
+    let info_bytes = info_bytes.ok_or_else(|| anyhow!("Could not fetch metadata"))?;
     let info: crate::torrent::TorrentInfo = serde_bencode::from_bytes(&info_bytes)?;
     
-    // 4. Construct a temporary `TorrentMetadata` object to pass to the download helper
-    let metadata = TorrentMetadata {
-        announce,
-        info,
-    };
+    // Construct a temporary `TorrentMetadata` object to pass to the download helper
+    let metadata = TorrentMetadata { announce, info };
 
-    // 5. Loop through peers again to find one to download the piece from.
+    // --- Phase 2: Download the Piece ---
     for peer_addr in peers {
         info!("Trying peer {peer_addr} for piece download");
-        // Reuse the robust, working helper from Milestone 5
+        // Reuse the robust, working helper from the orchestrator
         match crate::orchestrator::download_from_peer(peer_addr, &info_hash, &peer_id, &metadata, piece_index).await {
             Ok(piece_data) => {
                 std::fs::write(output_path, &piece_data)?;
                 info!("Piece {piece_index} downloaded to {}", output_path.display());
+                println!("Piece {} downloaded to {}.", piece_index, output_path.display());
                 return Ok(()); // Success!
             }
             Err(e) => {

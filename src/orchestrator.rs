@@ -60,10 +60,24 @@ impl Orchestrator {
                 tasks::handle_magnet_handshake(magnet_link).await?
             }
             Command::MagnetInfo { magnet_link } => tasks::handle_magnet_info(magnet_link).await?,
-
+            Command::MagnetDownloadPiece {
+                output,
+                magnet_link,
+                piece_index,
+            } => tasks::handle_magnet_download_piece(output, magnet_link, *piece_index).await?,
+            Command::MagnetDownload {
+                output,
+                magnet_link,
+            } => self.handle_magnet_download(output, magnet_link).await?,
             _ => unimplemented!("This command is not yet implemented"),
         }
-
+/*
+    async fn handle_magnet_download(
+        &self,
+        output_path: &PathBuf,
+        magnet_link: &str,
+    ) -> Result<()> {
+ */
         info!("Orchestrator shutting down.");
         Ok(())
     }
