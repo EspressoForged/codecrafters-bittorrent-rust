@@ -12,7 +12,7 @@ futures = "0.3.28"                              # Provides the StreamExt trait f
 hex = "0.4.3"
 reqwest = { version = "0.11.18", features = ["json"] } # For making asynchronous HTTP requests to the tracker.
 serde = { version = "1.0.136", features = ["derive"] } # The core serialization/deserialization framework.
-serde_bencode = "0.2.3"                         # The data format driver for Bencode.
+serde_bencode = "0.2.4"                         # The data format driver for Bencode.
 serde_bytes = "0.11.12"                         # A helper for efficiently handling byte strings with serde.
 serde_json = "1.0.105"                          # The data format driver for JSON, used for the 'decode' command.
 serde_urlencoded = "0.7.1"                      # For building URL query strings.

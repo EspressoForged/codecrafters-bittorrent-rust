@@ -5,6 +5,7 @@ use crate::{
         CommandRxFromOrchestrator, CommandToNetwork, EventFromNetwork, EventTxFromNetwork, PeerId,
     },
     pwp::{BitTorrentCodec, PeerMessage},
+    utils::{build_handshake_message, generate_peer_id},
 };
 use anyhow::{Context, Result};
 use futures::{stream::StreamExt, SinkExt};
@@ -133,7 +134,7 @@ async fn peer_actor_logic(
         .context("Failed to connect to peer")?;
 
     // Perform the BitTorrent handshake.
-    let handshake_msg = crate::orchestrator::build_handshake_message(&info_hash, &peer_id);
+    let handshake_msg = build_handshake_message(&info_hash, &peer_id);
     stream
         .write_all(&handshake_msg)
         .await

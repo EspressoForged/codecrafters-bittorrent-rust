@@ -3,7 +3,9 @@ mod messages;
 mod network;
 mod orchestrator;
 mod pwp;
+mod session;
 mod storage;
+mod tasks;
 mod torrent;
 pub mod utils;
 
