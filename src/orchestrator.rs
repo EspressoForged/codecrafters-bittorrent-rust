@@ -230,9 +230,14 @@ impl Orchestrator {
             EventFromNetwork::PeerDisconnected(id) => {
                 info!("Peer {id:?} disconnected.");
                 if let Some(peer_state) = state.peers.remove(&id) {
-                    for i in 0..state.pieces.len() {
-                        if peer_has_piece(&peer_state.bitfield, i) {
-                            state.piece_rarity[i] -= 1;
+                    // This check is important. If the peer disconnected before sending a bitfield,
+                    // it hasn't contributed to the rarity map, so there's nothing to undo.
+                    if !peer_state.bitfield.is_empty() {
+                        for i in 0..state.pieces.len() {
+                            if peer_has_piece(&peer_state.bitfield, i) {
+                                // This peer is gone, so this piece is now one step rarer.
+                                state.piece_rarity[i] -= 1;
+                            }
                         }
                     }
                     for (piece_index, piece) in state.in_flight_pieces.iter() {
@@ -329,6 +334,8 @@ impl Orchestrator {
             .iter()
             .enumerate()
             .filter(|(_, &status)| status == PieceStatus::Needed)
+            // Use `min_by_key` to find the piece with the lowest rarity count.
+            // The piece index is used as a secondary key to break ties deterministically.
             .min_by_key(|(i, _)| (state.piece_rarity[*i], *i))
         {
             if let Some((&peer_id, _)) = state.peers.iter().find(|(_, peer)| !peer.choked && peer_has_piece(&peer.bitfield, piece_index)) {
