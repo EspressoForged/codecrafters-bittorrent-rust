@@ -1,4 +1,16 @@
 //! The Network Service is responsible for managing all peer connections.
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use anyhow::{Context, Result};
+use futures::{stream::StreamExt, SinkExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::mpsc,
+};
+use tokio_util::codec::Framed;
+use tracing::{info, warn};
 
 use crate::{
     messages::{
@@ -7,17 +19,6 @@ use crate::{
     pwp::{BitTorrentCodec, PeerMessage},
     utils::{build_handshake_message, generate_peer_id},
 };
-use anyhow::{Context, Result};
-use futures::{stream::StreamExt, SinkExt};
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    sync::mpsc,
-};
-use tokio_util::codec::Framed;
-use tracing::{info, warn};
 
 /// The main struct for the Network Service.
 pub struct NetworkService {

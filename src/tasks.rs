@@ -4,9 +4,15 @@ use crate::{
     pwp::{BitTorrentCodec, PeerMessage},
     torrent::{decode_peers_compact, TorrentMetadata, TrackerResponse},
     utils::{
-        bencode_to_json_value, build_extended_handshake_message, build_handshake_message,
-        build_tracker_url, generate_peer_id, hex, parse_magnet_link, parse_torrent_file,
-        peer_has_piece,
+        bencode_to_json_value,
+        build_extended_handshake_message,
+        build_handshake_message,
+        build_tracker_url,
+        generate_peer_id,
+        hex,
+        parse_magnet_link,
+        parse_torrent_file,
+        // peer_has_piece,
     },
 };
 use anyhow::{anyhow, Context, Result};
@@ -14,7 +20,6 @@ use bytes::{Buf, BufMut, BytesMut};
 use futures::{stream::StreamExt, SinkExt};
 use serde::{Deserialize, Serialize};
 use serde_bencode::value::Value as BencodeValue;
-use serde_json::Value as JsonValue;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -27,7 +32,6 @@ use tokio::{
 };
 use tokio_util::codec::Framed;
 use tracing::{info, warn};
-use url::Url;
 
 //== Structs for Magnet Link Tasks ==//
 
@@ -124,7 +128,7 @@ pub async fn handle_magnet_handshake(magnet_link: &str) -> Result<()> {
     let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
     let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
     let peers = decode_peers_compact(&tracker_info.peers)?;
-    let peer_addr = peers.get(0).ok_or_else(|| anyhow!("No peers found"))?;
+    let peer_addr = peers.first().ok_or_else(|| anyhow!("No peers found"))?;
     let mut stream = TcpStream::connect(peer_addr).await?;
     let handshake_msg = build_extended_handshake_message(&info_hash, &peer_id);
     stream.write_all(&handshake_msg).await?;
@@ -147,22 +151,23 @@ pub async fn handle_magnet_handshake(magnet_link: &str) -> Result<()> {
     let mut full_payload = BytesMut::with_capacity(1 + payload.len());
     full_payload.put_u8(0);
     full_payload.put(&payload[..]);
-    framed.send(PeerMessage::Extended(full_payload.freeze())).await?;
+    framed
+        .send(PeerMessage::Extended(full_payload.freeze()))
+        .await?;
     loop {
         let Some(Ok(msg)) = framed.next().await else {
-            return Err(anyhow!("Peer disconnected before sending extended handshake"));
+            return Err(anyhow!(
+                "Peer disconnected before sending extended handshake"
+            ));
         };
-        match msg {
-            PeerMessage::Extended(mut payload) => {
-                if payload.get_u8() == 0 {
-                    let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
-                    if let Some(metadata_id) = decoded.message_ids.get("ut_metadata") {
-                        println!("Peer Metadata Extension ID: {metadata_id}");
-                        break;
-                    }
+        if let PeerMessage::Extended(mut payload) = msg {
+            if payload.get_u8() == 0 {
+                let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
+                if let Some(metadata_id) = decoded.message_ids.get("ut_metadata") {
+                    println!("Peer Metadata Extension ID: {metadata_id}");
+                    break;
                 }
             }
-            _ => {}
         }
     }
     Ok(())
@@ -190,7 +195,8 @@ pub async fn handle_magnet_info(magnet_link: &str) -> Result<()> {
         }
     }
 
-    let info_bytes = info_bytes.ok_or_else(|| anyhow!("Could not fetch metadata from any peer."))?;
+    let info_bytes =
+        info_bytes.ok_or_else(|| anyhow!("Could not fetch metadata from any peer."))?;
 
     let mut hasher = Sha1::new();
     hasher.update(&info_bytes);
@@ -237,7 +243,7 @@ pub async fn handle_magnet_download_piece(
     }
     let info_bytes = info_bytes.ok_or_else(|| anyhow!("Could not fetch metadata"))?;
     let info: crate::torrent::TorrentInfo = serde_bencode::from_bytes(&info_bytes)?;
-    
+
     // Construct a temporary `TorrentMetadata` object to pass to the download helper
     let metadata = TorrentMetadata { announce, info };
 
@@ -245,11 +251,26 @@ pub async fn handle_magnet_download_piece(
     for peer_addr in peers {
         info!("Trying peer {peer_addr} for piece download");
         // Reuse the robust, working helper from the orchestrator
-        match crate::orchestrator::download_from_peer(peer_addr, &info_hash, &peer_id, &metadata, piece_index).await {
+        match crate::orchestrator::download_from_peer(
+            peer_addr,
+            &info_hash,
+            &peer_id,
+            &metadata,
+            piece_index,
+        )
+        .await
+        {
             Ok(piece_data) => {
                 std::fs::write(output_path, &piece_data)?;
-                info!("Piece {piece_index} downloaded to {}", output_path.display());
-                println!("Piece {} downloaded to {}.", piece_index, output_path.display());
+                info!(
+                    "Piece {piece_index} downloaded to {}",
+                    output_path.display()
+                );
+                println!(
+                    "Piece {} downloaded to {}.",
+                    piece_index,
+                    output_path.display()
+                );
                 return Ok(()); // Success!
             }
             Err(e) => {
@@ -260,7 +281,6 @@ pub async fn handle_magnet_download_piece(
 
     Err(anyhow!("All peers failed to provide piece {piece_index}."))
 }
-
 
 /// The definitive, robust implementation for the entire post-handshake
 /// metadata exchange process with a single peer.
@@ -275,18 +295,20 @@ pub(crate) async fn try_fetch_metadata_from_peer(
     let stream = timeout(TIMEOUT, TcpStream::connect(peer_addr))
         .await
         .context("Connection timed out")??;
-    
+
     // The handshake is raw bytes, not a length-prefixed `PeerMessage`.
     // We handle it by writing directly to the stream before using the codec.
     let mut framed = Framed::new(stream, BitTorrentCodec);
     let handshake_msg = build_extended_handshake_message(info_hash, peer_id);
     framed.get_mut().write_all(&handshake_msg).await?;
-    
+
     let mut response_buffer = [0u8; 68];
     timeout(TIMEOUT, framed.get_mut().read_exact(&mut response_buffer)).await??;
-    
+
     if response_buffer[28..48] != *info_hash || (response_buffer[25] & 0x10) == 0 {
-        return Err(anyhow!("Invalid handshake response or no extension support"));
+        return Err(anyhow!(
+            "Invalid handshake response or no extension support"
+        ));
     }
 
     // --- Phase 2: Extended Handshake Exchange ---
@@ -299,7 +321,9 @@ pub(crate) async fn try_fetch_metadata_from_peer(
     let mut full_payload = BytesMut::with_capacity(1 + payload.len());
     full_payload.put_u8(0); // extended message ID for handshake is 0
     full_payload.put(&payload[..]);
-    framed.send(PeerMessage::Extended(full_payload.freeze())).await?;
+    framed
+        .send(PeerMessage::Extended(full_payload.freeze()))
+        .await?;
 
     // This loop waits for the peer's extended handshake, ignoring other messages.
     let (peer_ut_metadata_id, metadata_size) = loop {
@@ -311,7 +335,8 @@ pub(crate) async fn try_fetch_metadata_from_peer(
 
         match msg {
             PeerMessage::Extended(mut payload) => {
-                if payload.get_u8() == 0 { // Is it an extended handshake?
+                if payload.get_u8() == 0 {
+                    // Is it an extended handshake?
                     let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
                     let id = decoded.message_ids.get("ut_metadata").copied();
                     let size = decoded.metadata_size;
@@ -327,12 +352,17 @@ pub(crate) async fn try_fetch_metadata_from_peer(
 
     // --- Phase 3: Metadata Piece Download ---
     // Per the spec, we only need to download piece 0.
-    let request = MetadataRequest { msg_type: 0, piece: 0 };
+    let request = MetadataRequest {
+        msg_type: 0,
+        piece: 0,
+    };
     let req_payload = serde_bencode::to_bytes(&request)?;
     let mut full_req_payload = BytesMut::with_capacity(1 + req_payload.len());
     full_req_payload.put_u8(peer_ut_metadata_id as u8);
     full_req_payload.put(&req_payload[..]);
-    framed.send(PeerMessage::Extended(full_req_payload.freeze())).await?;
+    framed
+        .send(PeerMessage::Extended(full_req_payload.freeze()))
+        .await?;
 
     // This final loop waits for the single metadata piece response.
     let info_bytes = loop {
@@ -351,7 +381,7 @@ pub(crate) async fn try_fetch_metadata_from_peer(
                 // 2. Re-serialize the parsed value back to bytes to find out its exact length.
                 let dict_bytes = serde_bencode::to_bytes(&header_value)?;
                 let dict_len = dict_bytes.len();
-                
+
                 // 3. The data is the rest of the payload *after* the header's length.
                 // `split_off` is on BytesMut, so we convert first.
                 let mut mutable_payload = BytesMut::from(payload.as_ref());
@@ -360,7 +390,7 @@ pub(crate) async fn try_fetch_metadata_from_peer(
 
                 // 4. Now, parse the known-good header bytes into our specific struct.
                 let response: MetadataResponse = serde_bencode::from_bytes(&dict_bytes)?;
-                
+
                 if response.msg_type == 1 && response.piece == 0 {
                     if data_bytes.len() == metadata_size as usize {
                         break data_bytes; // Success!

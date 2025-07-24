@@ -1,7 +1,9 @@
 //! The Storage Service is responsible for all disk I/O.
 
 use crate::{
-    messages::{CommandRxFromOrchestratorForStorage, CommandToStorage, EventFromStorage, EventTxFromStorage},
+    messages::{
+        CommandRxFromOrchestratorForStorage, CommandToStorage, EventFromStorage, EventTxFromStorage,
+    },
     torrent::TorrentMetadata,
 };
 use anyhow::Result;
@@ -51,7 +53,9 @@ impl StorageService {
                         warn!("Failed to write piece {index}: {e}");
                     } else {
                         info!("Successfully wrote piece {index} to disk.");
-                        self.event_tx.send(EventFromStorage::PieceWritten(index)).await?;
+                        self.event_tx
+                            .send(EventFromStorage::PieceWritten(index))
+                            .await?;
                     }
                 }
             }

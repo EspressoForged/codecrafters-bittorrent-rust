@@ -180,7 +180,6 @@ impl Encoder<PeerMessage> for BitTorrentCodec {
                 index,
                 begin,
                 length,
-                            
             } => {
                 dst.put_u32(13);
                 dst.put_u8(8);

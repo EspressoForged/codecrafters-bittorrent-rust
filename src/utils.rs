@@ -1,13 +1,12 @@
-use crate::pwp::PeerMessage;
-use crate::torrent::TorrentMetadata;
+use std::path::PathBuf;
+
 use anyhow::{anyhow, Context, Result};
-use bytes::BytesMut;
-use bytes::BufMut;
 use serde_bencode::value::Value as BencodeValue;
 use serde_json::Value as JsonValue;
 use sha1::{Digest, Sha1};
-use std::path::PathBuf;
 use url::Url;
+
+use crate::torrent::TorrentMetadata;
 
 /// A helper module for encoding and decoding hexadecimal strings.
 pub mod hex {
@@ -46,8 +45,8 @@ pub fn bencode_to_json_value(bencode_value: BencodeValue) -> Result<JsonValue> {
         BencodeValue::Dict(d) => {
             let mut json_map = serde_json::Map::new();
             for (key_bytes, val) in d {
-                let key_str =
-                    String::from_utf8(key_bytes).context("Bencoded dictionary key is not valid UTF-8")?;
+                let key_str = String::from_utf8(key_bytes)
+                    .context("Bencoded dictionary key is not valid UTF-8")?;
                 let val_json = bencode_to_json_value(val)?;
                 json_map.insert(key_str, val_json);
             }
@@ -113,8 +112,14 @@ pub fn build_tracker_url(
     peer_id: &[u8; 20],
     length: usize,
 ) -> Result<String> {
-    let info_hash_encoded = info_hash.iter().map(|&b| format!("%{:02x}", b)).collect::<String>();
-    let peer_id_encoded = peer_id.iter().map(|&b| format!("%{:02x}", b)).collect::<String>();
+    let info_hash_encoded = info_hash
+        .iter()
+        .map(|&b| format!("%{b:02x}"))
+        .collect::<String>();
+    let peer_id_encoded = peer_id
+        .iter()
+        .map(|&b| format!("%{b:02x}"))
+        .collect::<String>();
     let params = serde_urlencoded::to_string([
         ("port", "6881"),
         ("uploaded", "0"),
@@ -123,19 +128,20 @@ pub fn build_tracker_url(
         ("compact", "1"),
     ])?;
     Ok(format!(
-        "{}?info_hash={}&peer_id={}&{}",
-        base, info_hash_encoded, peer_id_encoded, params
+        "{base}?info_hash={info_hash_encoded}&peer_id={peer_id_encoded}&{params}"
     ))
 }
 
 /// Parses a magnet link to extract the info hash and tracker announce URL.
 pub fn parse_magnet_link(magnet_link: &str) -> Result<([u8; 20], String)> {
     let url = Url::parse(magnet_link)?;
-    let info_hash_hex = url.query_pairs()
+    let info_hash_hex = url
+        .query_pairs()
         .find(|(key, _)| key == "xt")
         .map(|(_, val)| val.strip_prefix("urn:btih:").unwrap_or(&val).to_string())
         .ok_or_else(|| anyhow!("Magnet link missing 'xt' (info hash) parameter"))?;
-    let announce = url.query_pairs()
+    let announce = url
+        .query_pairs()
         .find(|(key, _)| key == "tr")
         .map(|(_, val)| val.to_string())
         .ok_or_else(|| anyhow!("Magnet link missing 'tr' (tracker) parameter"))?;

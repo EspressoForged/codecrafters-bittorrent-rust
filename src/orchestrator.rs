@@ -8,25 +8,29 @@ use crate::{
     session::{InFlightPiece, PeerState, PieceStatus, SessionState},
     storage::StorageService,
     tasks::{
-        handle_decode_command, handle_handshake_command, handle_info_command, handle_magnet_download_piece, handle_magnet_handshake, handle_magnet_info, handle_magnet_parse, handle_peers_command, try_fetch_metadata_from_peer, ExtendedHandshakePayload, MetadataRequest, MetadataResponse
-    },    
+        handle_decode_command, handle_handshake_command, handle_info_command,
+        handle_magnet_download_piece, handle_magnet_handshake, handle_magnet_info,
+        handle_magnet_parse, handle_peers_command, try_fetch_metadata_from_peer,
+        ExtendedHandshakePayload, MetadataRequest, MetadataResponse,
+    },
     torrent::{decode_peers_compact, TorrentMetadata, TrackerResponse},
     utils::{
-        build_handshake_message, build_tracker_url, generate_peer_id, parse_magnet_link, parse_torrent_file, peer_has_piece
+        build_handshake_message, build_tracker_url, generate_peer_id, parse_magnet_link,
+        parse_torrent_file, peer_has_piece,
     },
 };
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, BufMut, BytesMut};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use tokio::sync::mpsc;
-use tracing::{info, warn};
-use std::net::SocketAddr;
-use tokio::net::TcpStream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::codec::Framed;
 use futures::{stream::StreamExt, SinkExt};
-use sha1::{Sha1, Digest};
+use sha1::{Digest, Sha1};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::{collections::HashMap, path::Path};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_util::codec::Framed;
+use tracing::{info, warn};
 
 pub struct Orchestrator {
     config: Config,
@@ -46,7 +50,7 @@ impl Orchestrator {
             Command::Peers { path } => handle_peers_command(path).await?,
             Command::Handshake { path, peer_addr } => {
                 handle_handshake_command(path, *peer_addr).await?
-            }            
+            }
             Command::DownloadPiece {
                 output,
                 path,
@@ -55,7 +59,9 @@ impl Orchestrator {
                 self.handle_download_piece_command(output, path, *piece_index)
                     .await?
             }
-            Command::Download { output, path } => self.handle_download_command(output, path).await?,
+            Command::Download { output, path } => {
+                self.handle_download_command(output, path).await?
+            }
             Command::MagnetParse { magnet_link } => handle_magnet_parse(magnet_link)?,
             Command::MagnetHandshake { magnet_link } => {
                 handle_magnet_handshake(magnet_link).await?
@@ -70,15 +76,7 @@ impl Orchestrator {
                 output,
                 magnet_link,
             } => self.handle_magnet_download(output, magnet_link).await?,
-            _ => unimplemented!("This command is not yet implemented"),
         }
-/*
-    async fn handle_magnet_download(
-        &self,
-        output_path: &PathBuf,
-        magnet_link: &str,
-    ) -> Result<()> {
- */
         info!("Orchestrator shutting down.");
         Ok(())
     }
@@ -94,10 +92,14 @@ impl Orchestrator {
         let peers = self.discover_peers(&metadata, &info_hash, &peer_id).await?;
         for peer_addr in peers {
             info!("Trying peer: {peer_addr}");
-            match download_from_peer(peer_addr, &info_hash, &peer_id, &metadata, piece_index).await {
+            match download_from_peer(peer_addr, &info_hash, &peer_id, &metadata, piece_index).await
+            {
                 Ok(piece_data) => {
                     std::fs::write(output_path, &piece_data)?;
-                    info!("Piece {piece_index} downloaded to {}", output_path.display());
+                    info!(
+                        "Piece {piece_index} downloaded to {}",
+                        output_path.display()
+                    );
                     return Ok(());
                 }
                 Err(e) => {
@@ -108,21 +110,26 @@ impl Orchestrator {
         Err(anyhow!("All peers failed."))
     }
 
-    async fn discover_peers(&self, metadata: &TorrentMetadata, info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Result<Vec<SocketAddr>> {
+    async fn discover_peers(
+        &self,
+        metadata: &TorrentMetadata,
+        info_hash: &[u8; 20],
+        peer_id: &[u8; 20],
+    ) -> Result<Vec<SocketAddr>> {
         // let (metadata, info_hash) = parse_torrent_file(path)?;
         // let peer_id = generate_peer_id();
-        let tracker_url = build_tracker_url(
-            &metadata.announce,
-            &info_hash,
-            &peer_id,
-            metadata.info.length,
-        )?;
+        let tracker_url =
+            build_tracker_url(&metadata.announce, info_hash, peer_id, metadata.info.length)?;
         let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
         let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
         decode_peers_compact(&tracker_info.peers)
     }
 
-    async fn handle_download_command(&self, output_path: &PathBuf, torrent_path: &PathBuf) -> Result<()> {
+    async fn handle_download_command(
+        &self,
+        output_path: &PathBuf,
+        torrent_path: &PathBuf,
+    ) -> Result<()> {
         let (metadata, info_hash) = parse_torrent_file(torrent_path)?;
         let peer_id = generate_peer_id();
         let initial_peers = self.discover_peers(&metadata, &info_hash, &peer_id).await?;
@@ -173,8 +180,8 @@ impl Orchestrator {
     async fn run_main_loop(
         &self,
         initial_peers: Vec<SocketAddr>,
-        path: &PathBuf,
-        output_path: &PathBuf,
+        path: &Path,
+        output_path: &Path,
         command_tx: messages::CommandTxToNetwork,
         event_rx: &mut messages::EventRxFromNetwork,
         storage_rx: &mut messages::EventRxFromStorage,
@@ -184,7 +191,9 @@ impl Orchestrator {
         info!("Starting main event loop for download.");
 
         for peer in initial_peers {
-            command_tx.send(CommandToNetwork::ConnectToPeer(peer)).await?;
+            command_tx
+                .send(CommandToNetwork::ConnectToPeer(peer))
+                .await?;
         }
 
         loop {
@@ -225,7 +234,8 @@ impl Orchestrator {
                 state.peers.insert(id, peer_state);
             }
             EventFromNetwork::MessageReceived(id, msg) => {
-                self.handle_peer_message(id, msg, state, command_tx, storage_tx).await?;
+                self.handle_peer_message(id, msg, state, command_tx, storage_tx)
+                    .await?;
             }
             EventFromNetwork::PeerDisconnected(id) => {
                 info!("Peer {id:?} disconnected.");
@@ -274,7 +284,10 @@ impl Orchestrator {
         command_tx: &messages::CommandTxToNetwork,
         storage_tx: &messages::CommandTxToStorage,
     ) -> Result<()> {
-        let peer = state.peers.get_mut(&peer_id).ok_or_else(|| anyhow!("Received message from unknown peer {peer_id:?}"))?;
+        let peer = state
+            .peers
+            .get_mut(&peer_id)
+            .ok_or_else(|| anyhow!("Received message from unknown peer {peer_id:?}"))?;
 
         match msg {
             crate::pwp::PeerMessage::Bitfield(bitfield) => {
@@ -284,7 +297,12 @@ impl Orchestrator {
                         state.piece_rarity[i] += 1;
                     }
                 }
-                command_tx.send(CommandToNetwork::SendMessage(peer_id, crate::pwp::PeerMessage::Interested)).await?;
+                command_tx
+                    .send(CommandToNetwork::SendMessage(
+                        peer_id,
+                        crate::pwp::PeerMessage::Interested,
+                    ))
+                    .await?;
             }
             crate::pwp::PeerMessage::Unchoke => {
                 peer.choked = false;
@@ -295,24 +313,33 @@ impl Orchestrator {
                     let block_index = (begin / (16 * 1024)) as usize;
                     if !piece.blocks_received[block_index] {
                         piece.blocks_received[block_index] = true;
-                        piece.data[begin as usize..begin as usize + data.len()].copy_from_slice(&data);
+                        piece.data[begin as usize..begin as usize + data.len()]
+                            .copy_from_slice(&data);
 
                         if piece.blocks_received.iter().all(|&b| b) {
                             let mut hasher = Sha1::new();
                             hasher.update(&piece.data);
                             let piece_hash: [u8; 20] = hasher.finalize().into();
-                            let expected_hash = &state.metadata.info.pieces[index as usize * 20..(index as usize + 1) * 20];
+                            let expected_hash = &state.metadata.info.pieces
+                                [index as usize * 20..(index as usize + 1) * 20];
 
                             if piece_hash == expected_hash {
                                 info!("Piece {index} successfully downloaded and verified.");
                                 state.pieces[index as usize] = PieceStatus::Have;
                                 state._downloaded_pieces += 1;
-                                storage_tx.send(CommandToStorage::WritePiece {
-                                    index: index as usize,
-                                    data: piece.data.clone(),
-                                }).await?;
+                                storage_tx
+                                    .send(CommandToStorage::WritePiece {
+                                        index: index as usize,
+                                        data: piece.data.clone(),
+                                    })
+                                    .await?;
                                 for &id in state.peers.keys() {
-                                    command_tx.send(CommandToNetwork::SendMessage(id, crate::pwp::PeerMessage::Have(index))).await?;
+                                    command_tx
+                                        .send(CommandToNetwork::SendMessage(
+                                            id,
+                                            crate::pwp::PeerMessage::Have(index),
+                                        ))
+                                        .await?;
                                 }
                             } else {
                                 warn!("Piece {index} hash mismatch. Re-queuing.");
@@ -329,8 +356,13 @@ impl Orchestrator {
         Ok(())
     }
 
-    async fn run_scheduler(&self, state: &mut SessionState, command_tx: &messages::CommandTxToNetwork) -> Result<()> {
-        if let Some((piece_index, _)) = state.pieces
+    async fn run_scheduler(
+        &self,
+        state: &mut SessionState,
+        command_tx: &messages::CommandTxToNetwork,
+    ) -> Result<()> {
+        if let Some((piece_index, _)) = state
+            .pieces
             .iter()
             .enumerate()
             .filter(|(_, &status)| status == PieceStatus::Needed)
@@ -338,19 +370,27 @@ impl Orchestrator {
             // The piece index is used as a secondary key to break ties deterministically.
             .min_by_key(|(i, _)| (state.piece_rarity[*i], *i))
         {
-            if let Some((&peer_id, _)) = state.peers.iter().find(|(_, peer)| !peer.choked && peer_has_piece(&peer.bitfield, piece_index)) {
+            if let Some((&peer_id, _)) = state
+                .peers
+                .iter()
+                .find(|(_, peer)| !peer.choked && peer_has_piece(&peer.bitfield, piece_index))
+            {
                 info!("Scheduler: Assigning piece {piece_index} to peer {peer_id:?}");
                 state.pieces[piece_index] = PieceStatus::InFlight;
-                
+
                 let piece_length = state.metadata.info.piece_length;
                 let last_piece_index = state.pieces.len() - 1;
                 let piece_size = if piece_index == last_piece_index {
                     let remainder = state.metadata.info.length % piece_length;
-                    if remainder == 0 { piece_length } else { remainder }
+                    if remainder == 0 {
+                        piece_length
+                    } else {
+                        remainder
+                    }
                 } else {
                     piece_length
                 };
-                
+
                 const BLOCK_SIZE: u32 = 16 * 1024;
                 let block_count = (piece_size as f64 / BLOCK_SIZE as f64).ceil() as usize;
 
@@ -367,14 +407,16 @@ impl Orchestrator {
                 for i in 0..block_count {
                     let offset = (i * BLOCK_SIZE as usize) as u32;
                     let block_size = std::cmp::min(BLOCK_SIZE, piece_size as u32 - offset);
-                    command_tx.send(CommandToNetwork::SendMessage(
-                        peer_id,
-                        crate::pwp::PeerMessage::Request {
-                            index: piece_index as u32,
-                            begin: offset,
-                            length: block_size,
-                        },
-                    )).await?;
+                    command_tx
+                        .send(CommandToNetwork::SendMessage(
+                            peer_id,
+                            crate::pwp::PeerMessage::Request {
+                                index: piece_index as u32,
+                                begin: offset,
+                                length: block_size,
+                            },
+                        ))
+                        .await?;
                 }
             }
         }
@@ -394,22 +436,20 @@ impl Orchestrator {
         let peer_id = generate_peer_id();
         let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 1)?;
         let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
-        let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
-
+        // let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
 
         let temp_metadata_for_tracker = TorrentMetadata {
             announce: announce.clone(),
             info: crate::torrent::TorrentInfo {
                 name: "".to_string(), // Name is unknown
-                length: 1, // Use a non-zero length
+                length: 1,            // Use a non-zero length
                 piece_length: 0,
                 pieces: Vec::new(),
             },
         };
-        let peers = self.discover_peers(&temp_metadata_for_tracker, &info_hash, &peer_id).await?;
-
-
-
+        let peers = self
+            .discover_peers(&temp_metadata_for_tracker, &info_hash, &peer_id)
+            .await?;
 
         let mut info_bytes = None;
         for peer_addr in &peers {
@@ -454,8 +494,9 @@ impl Orchestrator {
         tokio::spawn(async move { network_service.run().await });
 
         if let Some(parent) = output_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create parent directory: {}", parent.display())
+            })?;
         }
 
         // Spawn the Storage Service.
@@ -470,7 +511,7 @@ impl Orchestrator {
 
         // A magnet link doesn't have a filename, so we use a placeholder for logging.
         let temp_torrent_path = PathBuf::from("magnet.torrent");
-        
+
         // Enter the main event loop to download the file.
         self.run_main_loop(
             peers,
@@ -511,7 +552,11 @@ pub async fn download_from_peer(
     }
     let mut framed = Framed::new(stream, BitTorrentCodec);
     let peer_bitfield = loop {
-        match framed.next().await.ok_or_else(|| anyhow!("Peer disconnected before sending bitfield"))?? {
+        match framed
+            .next()
+            .await
+            .ok_or_else(|| anyhow!("Peer disconnected before sending bitfield"))??
+        {
             PeerMessage::Bitfield(bytes) => break bytes,
             PeerMessage::KeepAlive => continue,
             other => return Err(anyhow!("Expected bitfield, got {other:?}")),
@@ -521,38 +566,51 @@ pub async fn download_from_peer(
         return Err(anyhow!("Peer does not have piece {piece_index}"));
     }
     framed.send(PeerMessage::Interested).await?;
-    let unchoke_msg = framed.next().await.ok_or_else(|| anyhow!("Peer did not send unchoke"))??;
+    let unchoke_msg = framed
+        .next()
+        .await
+        .ok_or_else(|| anyhow!("Peer did not send unchoke"))??;
     if !matches!(unchoke_msg, PeerMessage::Unchoke) {
-        return Err(anyhow!("Expected unchoke message from peer, got {unchoke_msg:?}"));
+        return Err(anyhow!(
+            "Expected unchoke message from peer, got {unchoke_msg:?}"
+        ));
     }
     const BLOCK_SIZE: u32 = 16 * 1024;
     let piece_length = metadata.info.piece_length;
     let last_piece_index = metadata.info.pieces.chunks(20).len() - 1;
     let piece_size = if piece_index == last_piece_index {
         let remainder = metadata.info.length % piece_length;
-        if remainder == 0 { piece_length } else { remainder }
+        if remainder == 0 {
+            piece_length
+        } else {
+            remainder
+        }
     } else {
         piece_length
     } as u32;
-    
+
     let mut piece_data = Vec::with_capacity(piece_size as usize);
-    
+
     let num_blocks = (piece_size as f64 / BLOCK_SIZE as f64).ceil() as u32;
     for block_index in 0..num_blocks {
         let offset = block_index * BLOCK_SIZE;
         let block_size = std::cmp::min(BLOCK_SIZE, piece_size - offset);
-        framed.send(PeerMessage::Request {
-            index: piece_index as u32,
-            begin: offset,
-            length: block_size,
-        }).await?;
+        framed
+            .send(PeerMessage::Request {
+                index: piece_index as u32,
+                begin: offset,
+                length: block_size,
+            })
+            .await?;
     }
-    
+
     while piece_data.len() < piece_size as usize {
         if let Some(Ok(PeerMessage::Piece { data, .. })) = framed.next().await {
             piece_data.extend_from_slice(&data);
         } else {
-            return Err(anyhow!("Peer disconnected or sent invalid message while sending piece data"));
+            return Err(anyhow!(
+                "Peer disconnected or sent invalid message while sending piece data"
+            ));
         }
     }
 
@@ -580,15 +638,20 @@ async fn perform_metadata_exchange(
     let mut full_payload = BytesMut::with_capacity(1 + payload.len());
     full_payload.put_u8(0); // extended message ID for handshake is 0
     full_payload.put(&payload[..]);
-    framed.send(PeerMessage::Extended(full_payload.freeze())).await?;
+    framed
+        .send(PeerMessage::Extended(full_payload.freeze()))
+        .await?;
 
     // 2. Loop until we get the peer's extended handshake and their ut_metadata ID.
     let mut peer_ut_metadata_id = None;
     while peer_ut_metadata_id.is_none() {
-        let Some(Ok(msg)) = framed.next().await else { return Err(anyhow!("Peer disconnected")) };
+        let Some(Ok(msg)) = framed.next().await else {
+            return Err(anyhow!("Peer disconnected"));
+        };
         match msg {
             PeerMessage::Extended(mut payload) => {
-                if payload.get_u8() == 0 { // Is it an extended handshake?
+                if payload.get_u8() == 0 {
+                    // Is it an extended handshake?
                     let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
                     peer_ut_metadata_id = decoded.message_ids.get("ut_metadata").copied();
                 }
@@ -610,28 +673,37 @@ async fn perform_metadata_exchange(
             }
         }
 
-        let request = MetadataRequest { msg_type: 0, piece: next_piece_index };
+        let request = MetadataRequest {
+            msg_type: 0,
+            piece: next_piece_index,
+        };
         let payload = serde_bencode::to_bytes(&request)?;
         let mut full_payload = BytesMut::with_capacity(1 + payload.len());
         full_payload.put_u8(peer_ut_metadata_id as u8);
         full_payload.put(&payload[..]);
-        framed.send(PeerMessage::Extended(full_payload.freeze())).await?;
+        framed
+            .send(PeerMessage::Extended(full_payload.freeze()))
+            .await?;
 
         let response_msg = match framed.next().await {
             Some(Ok(msg)) => msg,
             _ => return Err(anyhow!("Peer disconnected")),
         };
-        
+
         match response_msg {
             PeerMessage::Extended(mut payload) => {
                 if payload.get_u8() as i64 != OUR_UT_METADATA_ID {
                     continue; // Not the message we're looking for
                 }
-                let end_of_dict = payload.iter().position(|&b| b == b'e').ok_or(anyhow!("Malformed dict"))? + 1;
+                let end_of_dict = payload
+                    .iter()
+                    .position(|&b| b == b'e')
+                    .ok_or(anyhow!("Malformed dict"))?
+                    + 1;
                 let dict_bytes = payload.split_to(end_of_dict);
                 let data_bytes = payload.to_vec();
                 let response: MetadataResponse = serde_bencode::from_bytes(&dict_bytes)?;
-                
+
                 if response.msg_type == 1 && response.piece == next_piece_index {
                     metadata_buf.extend_from_slice(&data_bytes);
                     total_size = response.total_size;
@@ -641,7 +713,7 @@ async fn perform_metadata_exchange(
             _ => info!("Ignoring message while waiting for metadata piece: {response_msg:?}"),
         }
     }
-    
+
     metadata_buf.truncate(total_size.unwrap_or(0));
     Ok(metadata_buf)
 }
