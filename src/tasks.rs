@@ -53,8 +53,6 @@ pub struct MetadataRequest {
 pub struct MetadataResponse {
     pub msg_type: u8,
     pub piece: usize,
-    #[serde(default)]
-    pub total_size: Option<usize>,
 }
 
 //== Handler Functions ==//

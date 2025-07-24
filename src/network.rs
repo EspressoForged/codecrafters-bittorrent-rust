@@ -17,7 +17,7 @@ use crate::{
         CommandRxFromOrchestrator, CommandToNetwork, EventFromNetwork, EventTxFromNetwork, PeerId,
     },
     pwp::{BitTorrentCodec, PeerMessage},
-    utils::{build_handshake_message, generate_peer_id},
+    utils::build_handshake_message,
 };
 
 /// The main struct for the Network Service.

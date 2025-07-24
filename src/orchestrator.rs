@@ -11,7 +11,6 @@ use crate::{
         handle_decode_command, handle_handshake_command, handle_info_command,
         handle_magnet_download_piece, handle_magnet_handshake, handle_magnet_info,
         handle_magnet_parse, handle_peers_command, try_fetch_metadata_from_peer,
-        ExtendedHandshakePayload, MetadataRequest, MetadataResponse,
     },
     torrent::{decode_peers_compact, TorrentMetadata, TrackerResponse},
     utils::{
@@ -20,7 +19,6 @@ use crate::{
     },
 };
 use anyhow::{anyhow, Context, Result};
-use bytes::{Buf, BufMut, BytesMut};
 use futures::{stream::StreamExt, SinkExt};
 use sha1::{Digest, Sha1};
 use std::net::SocketAddr;
@@ -31,6 +29,18 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::codec::Framed;
 use tracing::{info, warn};
+
+/// A context object to hold the live state and communication channels
+/// for the main event loop.
+struct MainLoopContext<'a> {
+    // Senders can be owned, as they are cheap to clone.
+    command_tx: messages::CommandTxToNetwork,
+    storage_tx: messages::CommandTxToStorage,
+    // Receivers and state are mutable, so we borrow them.
+    event_rx: &'a mut messages::EventRxFromNetwork,
+    storage_rx: &'a mut messages::EventRxFromStorage,
+    state: &'a mut SessionState,
+}
 
 pub struct Orchestrator {
     config: Config,
@@ -141,7 +151,6 @@ impl Orchestrator {
             piece_rarity: vec![0; num_pieces],
             in_flight_pieces: HashMap::new(),
             metadata,
-            _downloaded_pieces: 0,
             written_pieces: 0,
         };
 
@@ -162,53 +171,49 @@ impl Orchestrator {
         .await?;
         tokio::spawn(async move { storage_service.run().await });
 
-        self.run_main_loop(
-            initial_peers,
-            torrent_path,
-            output_path,
-            net_cmd_tx,
-            &mut net_event_rx,
-            &mut storage_event_rx,
-            storage_cmd_tx,
-            &mut state,
-        )
-        .await?;
+        let mut context = MainLoopContext {
+            command_tx: net_cmd_tx,
+            storage_tx: storage_cmd_tx,
+            event_rx: &mut net_event_rx,
+            storage_rx: &mut storage_event_rx,
+            state: &mut state,
+        };
+
+        self.run_main_loop(torrent_path, output_path, initial_peers, &mut context)
+            .await?;
 
         Ok(())
     }
 
     async fn run_main_loop(
         &self,
-        initial_peers: Vec<SocketAddr>,
         path: &Path,
         output_path: &Path,
-        command_tx: messages::CommandTxToNetwork,
-        event_rx: &mut messages::EventRxFromNetwork,
-        storage_rx: &mut messages::EventRxFromStorage,
-        storage_tx: messages::CommandTxToStorage,
-        state: &mut SessionState,
+        initial_peers: Vec<SocketAddr>,
+        context: &mut MainLoopContext<'_>,
     ) -> Result<()> {
         info!("Starting main event loop for download.");
 
         for peer in initial_peers {
-            command_tx
+            context
+                .command_tx
                 .send(CommandToNetwork::ConnectToPeer(peer))
                 .await?;
         }
 
         loop {
-            if state.written_pieces as usize == state.pieces.len() {
+            if context.state.written_pieces as usize == context.state.pieces.len() {
                 info!("Download complete!");
                 println!("Downloaded {} to {}", path.display(), output_path.display());
                 break;
             }
 
             tokio::select! {
-                Some(event) = event_rx.recv() => {
-                    self.handle_network_event(event, state, &command_tx, &storage_tx).await?;
+                Some(event) = context.event_rx.recv() => {
+                    self.handle_network_event(event, context).await?;
                 }
-                Some(event) = storage_rx.recv() => {
-                    self.handle_storage_event(event, state).await?;
+                Some(event) = context.storage_rx.recv() => {
+                    self.handle_storage_event(event, context.state).await?;
                 }
                 else => { info!("All event channels closed."); break; }
             }
@@ -219,44 +224,51 @@ impl Orchestrator {
     async fn handle_network_event(
         &self,
         event: EventFromNetwork,
-        state: &mut SessionState,
-        command_tx: &messages::CommandTxToNetwork,
-        storage_tx: &messages::CommandTxToStorage,
+        context: &mut MainLoopContext<'_>,
     ) -> Result<()> {
         match event {
             EventFromNetwork::PeerConnected(id, addr) => {
                 info!("Peer {id:?} connected at {addr}");
                 let peer_state = PeerState {
-                    addr,
                     choked: true,
                     bitfield: Vec::new(),
                 };
-                state.peers.insert(id, peer_state);
+                context.state.peers.insert(id, peer_state);
             }
             EventFromNetwork::MessageReceived(id, msg) => {
-                self.handle_peer_message(id, msg, state, command_tx, storage_tx)
-                    .await?;
+                self.handle_peer_message(
+                    id,
+                    msg,
+                    context.state,
+                    &context.command_tx,
+                    &context.storage_tx,
+                )
+                .await?;
             }
             EventFromNetwork::PeerDisconnected(id) => {
                 info!("Peer {id:?} disconnected.");
-                if let Some(peer_state) = state.peers.remove(&id) {
+                if let Some(peer_state) = context.state.peers.remove(&id) {
                     // This check is important. If the peer disconnected before sending a bitfield,
                     // it hasn't contributed to the rarity map, so there's nothing to undo.
                     if !peer_state.bitfield.is_empty() {
-                        for i in 0..state.pieces.len() {
+                        for i in 0..context.state.pieces.len() {
                             if peer_has_piece(&peer_state.bitfield, i) {
                                 // This peer is gone, so this piece is now one step rarer.
-                                state.piece_rarity[i] -= 1;
+                                context.state.piece_rarity[i] -= 1;
                             }
                         }
                     }
-                    for (piece_index, piece) in state.in_flight_pieces.iter() {
+                    for (piece_index, piece) in context.state.in_flight_pieces.iter() {
                         if piece.peer_id == id {
-                            state.pieces[*piece_index] = PieceStatus::Needed;
+                            context.state.pieces[*piece_index] = PieceStatus::Needed;
                         }
                     }
-                    state.in_flight_pieces.retain(|_, p| p.peer_id != id);
-                    self.run_scheduler(state, command_tx).await?;
+                    context
+                        .state
+                        .in_flight_pieces
+                        .retain(|_, p| p.peer_id != id);
+                    self.run_scheduler(context.state, &context.command_tx)
+                        .await?;
                 }
             }
         }
@@ -326,7 +338,7 @@ impl Orchestrator {
                             if piece_hash == expected_hash {
                                 info!("Piece {index} successfully downloaded and verified.");
                                 state.pieces[index as usize] = PieceStatus::Have;
-                                state._downloaded_pieces += 1;
+                                // state._downloaded_pieces += 1;
                                 storage_tx
                                     .send(CommandToStorage::WritePiece {
                                         index: index as usize,
@@ -399,7 +411,7 @@ impl Orchestrator {
                     InFlightPiece {
                         peer_id,
                         blocks_received: vec![false; block_count],
-                        _block_count: block_count,
+                        // _block_count: block_count,
                         data: vec![0; piece_size],
                     },
                 );
@@ -434,8 +446,8 @@ impl Orchestrator {
         // --- Phase 1: Acquire Metadata (reusing our robust task helper) ---
         let (info_hash, announce) = parse_magnet_link(magnet_link)?;
         let peer_id = generate_peer_id();
-        let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 1)?;
-        let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
+        // let tracker_url = build_tracker_url(&announce, &info_hash, &peer_id, 1)?;
+        // let response_bytes = reqwest::get(tracker_url).await?.bytes().await?;
         // let tracker_info: TrackerResponse = serde_bencode::from_bytes(&response_bytes)?;
 
         let temp_metadata_for_tracker = TorrentMetadata {
@@ -479,7 +491,6 @@ impl Orchestrator {
             piece_rarity: vec![0; num_pieces],
             in_flight_pieces: HashMap::new(),
             metadata,
-            _downloaded_pieces: 0,
             written_pieces: 0,
         };
 
@@ -512,18 +523,17 @@ impl Orchestrator {
         // A magnet link doesn't have a filename, so we use a placeholder for logging.
         let temp_torrent_path = PathBuf::from("magnet.torrent");
 
+        let mut context = MainLoopContext {
+            command_tx: net_cmd_tx,
+            storage_tx: storage_cmd_tx,
+            event_rx: &mut net_event_rx,
+            storage_rx: &mut storage_event_rx,
+            state: &mut state,
+        };
+
         // Enter the main event loop to download the file.
-        self.run_main_loop(
-            peers,
-            &temp_torrent_path,
-            output_path,
-            net_cmd_tx,
-            &mut net_event_rx,
-            &mut storage_event_rx,
-            storage_cmd_tx,
-            &mut state,
-        )
-        .await
+        self.run_main_loop(&temp_torrent_path, output_path, peers, &mut context)
+            .await
     }
 }
 
@@ -622,98 +632,4 @@ pub async fn download_from_peer(
         return Err(anyhow!("Piece hash mismatch!"));
     }
     Ok(piece_data)
-}
-
-/// This NEW function unifies all post-handshake logic for metadata exchange.
-async fn perform_metadata_exchange(
-    framed: &mut Framed<TcpStream, BitTorrentCodec>,
-) -> Result<Vec<u8>> {
-    // 1. Send our extended handshake.
-    const OUR_UT_METADATA_ID: i64 = 1; // The ID we want the peer to use for metadata messages.
-    let our_ext_handshake = ExtendedHandshakePayload {
-        message_ids: HashMap::from([("ut_metadata".to_string(), OUR_UT_METADATA_ID)]),
-        metadata_size: None,
-    };
-    let payload = serde_bencode::to_bytes(&our_ext_handshake)?;
-    let mut full_payload = BytesMut::with_capacity(1 + payload.len());
-    full_payload.put_u8(0); // extended message ID for handshake is 0
-    full_payload.put(&payload[..]);
-    framed
-        .send(PeerMessage::Extended(full_payload.freeze()))
-        .await?;
-
-    // 2. Loop until we get the peer's extended handshake and their ut_metadata ID.
-    let mut peer_ut_metadata_id = None;
-    while peer_ut_metadata_id.is_none() {
-        let Some(Ok(msg)) = framed.next().await else {
-            return Err(anyhow!("Peer disconnected"));
-        };
-        match msg {
-            PeerMessage::Extended(mut payload) => {
-                if payload.get_u8() == 0 {
-                    // Is it an extended handshake?
-                    let decoded: ExtendedHandshakePayload = serde_bencode::from_bytes(&payload)?;
-                    peer_ut_metadata_id = decoded.message_ids.get("ut_metadata").copied();
-                }
-            }
-            _ => info!("Ignoring message while waiting for extended handshake: {msg:?}"),
-        }
-    }
-    let peer_ut_metadata_id = peer_ut_metadata_id.unwrap();
-
-    // 3. Loop until we have downloaded all metadata pieces.
-    let mut metadata_buf = Vec::new();
-    let mut total_size: Option<usize> = None;
-    let mut next_piece_index = 0;
-
-    loop {
-        if let Some(size) = total_size {
-            if metadata_buf.len() >= size {
-                break;
-            }
-        }
-
-        let request = MetadataRequest {
-            msg_type: 0,
-            piece: next_piece_index,
-        };
-        let payload = serde_bencode::to_bytes(&request)?;
-        let mut full_payload = BytesMut::with_capacity(1 + payload.len());
-        full_payload.put_u8(peer_ut_metadata_id as u8);
-        full_payload.put(&payload[..]);
-        framed
-            .send(PeerMessage::Extended(full_payload.freeze()))
-            .await?;
-
-        let response_msg = match framed.next().await {
-            Some(Ok(msg)) => msg,
-            _ => return Err(anyhow!("Peer disconnected")),
-        };
-
-        match response_msg {
-            PeerMessage::Extended(mut payload) => {
-                if payload.get_u8() as i64 != OUR_UT_METADATA_ID {
-                    continue; // Not the message we're looking for
-                }
-                let end_of_dict = payload
-                    .iter()
-                    .position(|&b| b == b'e')
-                    .ok_or(anyhow!("Malformed dict"))?
-                    + 1;
-                let dict_bytes = payload.split_to(end_of_dict);
-                let data_bytes = payload.to_vec();
-                let response: MetadataResponse = serde_bencode::from_bytes(&dict_bytes)?;
-
-                if response.msg_type == 1 && response.piece == next_piece_index {
-                    metadata_buf.extend_from_slice(&data_bytes);
-                    total_size = response.total_size;
-                    next_piece_index += 1;
-                }
-            }
-            _ => info!("Ignoring message while waiting for metadata piece: {response_msg:?}"),
-        }
-    }
-
-    metadata_buf.truncate(total_size.unwrap_or(0));
-    Ok(metadata_buf)
 }
